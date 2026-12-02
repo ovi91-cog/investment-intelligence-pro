@@ -1,0 +1,77 @@
+name: Publicar mercados abiertos
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '37 19 * * 1-5'
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install xlrd==2.0.2
+      - name: Preparar datos publicables
+        run: |
+          mkdir -p site
+          cp index.html site/index.html
+          python - <<'PY'
+          import urllib.request, xml.etree.ElementTree as ET, json, math, datetime
+          import xlrd
+          assets, errors = [], []
+          def get(url):
+              req=urllib.request.Request(url,headers={'User-Agent':'Investment Intelligence Pro/0.4 (public statistics)'})
+              with urllib.request.urlopen(req,timeout=60) as r: return r.read()
+          def add(ticker,name,kind,currency,source,rows):
+              rows=sorted({d:float(v) for d,v in rows if isinstance(v,(int,float)) and math.isfinite(v) and v>0}.items())[-8000:]
+              if len(rows)<2: raise ValueError('serie insuficiente')
+              assets.append(dict(ticker=ticker,name=name,type=kind,currency=currency,source=source,history=rows))
+          try:
+              root=ET.fromstring(get('https://www.ecb.europa.eu/stats/eurofxref/eurofxref-hist.xml'))
+              daily={el.attrib['time']:{c.attrib['currency']:float(c.attrib['rate']) for c in el if 'currency' in c.attrib} for el in root.iter() if 'time' in el.attrib}
+              for base,quote in [('EUR','USD'),('GBP','USD'),('USD','JPY'),('EUR','GBP')]:
+                  rows=[]
+                  for d,r in daily.items():
+                      r['EUR']=1.0
+                      if base in r and quote in r: rows.append((d,r[quote]/r[base]))
+                  add(base+quote,base+'/'+quote,'Divisas',quote,'BCE · referencia diaria / cruces calculados',rows)
+          except Exception as e: errors.append('BCE: '+str(e)[:150])
+          for code,ticker,name in [('RBRTE','BRENT-SPOT','Petróleo Brent (spot)'),('RWTC','WTI-SPOT','Petróleo WTI (spot)')]:
+              try:
+                  book=xlrd.open_workbook(file_contents=get('https://www.eia.gov/dnav/pet/hist_xls/'+code+'d.xls'))
+                  sheet=book.sheet_by_name('Data 1')
+                  rows=[]
+                  for i in range(sheet.nrows):
+                      if sheet.cell_type(i,0)==xlrd.XL_CELL_DATE and sheet.cell_type(i,1)==xlrd.XL_CELL_NUMBER:
+                          d=xlrd.xldate_as_datetime(sheet.cell_value(i,0),book.datemode).date().isoformat()
+                          rows.append((d,sheet.cell_value(i,1)))
+                  add(ticker,name,'Materias primas','USD/barril','EIA · spot diario, sin futuros',rows)
+              except Exception as e: errors.append(ticker+': '+str(e)[:150])
+          print('Series:',len(assets),'Errores:',errors)
+          if not assets: raise SystemExit('Ninguna fuente disponible; se conserva el despliegue anterior.')
+          with open('site/public-market.json','w',encoding='utf-8') as f: json.dump(dict(assets=assets,errors=errors,generated=datetime.datetime.now(datetime.timezone.utc).isoformat()),f,ensure_ascii=False,allow_nan=False)
+          PY
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v4
